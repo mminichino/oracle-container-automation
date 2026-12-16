@@ -29,6 +29,10 @@ case $DB_INSTALL_VERSION in
   "19.3.0")
     DB_INSTALL_PKG="oracle-database-preinstall-19c"
     ;;
+  "23.26.1")
+    # 26ai: Oracle does not publish a 26ai-specific package; the 23ai preinstall package applies
+    DB_INSTALL_PKG="oracle-database-preinstall-23ai"
+    ;;
   *)
     DB_INSTALL_PKG="oracle-rdbms-server-11gR2-preinstall"
     ;;

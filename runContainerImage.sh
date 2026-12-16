@@ -77,6 +77,9 @@ if [ -f $DATA_MOUNT/dbconfig/*.dbconfig ]; then
 	  "19.0.0.0")
 	    VERSION="19.3.0"
 	    ;;
+	  "23.0.0.0")
+	    VERSION="23.26.1"
+	    ;;
       esac
       IMAGE_NAME="oracle/database:${VERSION}-ee"
    elif [ "$VERSION_OPT" -eq 1 ]; then
