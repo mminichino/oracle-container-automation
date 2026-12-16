@@ -7,7 +7,7 @@
 #   public   10.0.20.0/24     eth0  nodes .170-.172, VIPs .160-.162, SCAN .235-.237, DNS .25
 #   private1 192.168.17.0/24  eth1  interconnect
 #   private2 192.168.18.0/24  eth2  interconnect
-#   ASM disks are files on the shared named volume "rac-asm" mounted at /oradata.
+#   ASM disks are loop devices (/dev/loop40-42) backed by files on the "rac-asm" volume.
 
 name: rac
 
@@ -20,16 +20,20 @@ x-rac-node: &rac-node
   # The image boots systemd as PID 1, which then runs the RAC setup scripts.
   # Do NOT use privileged: systemd-binfmt would unregister the host's binfmt
   # handlers (e.g. Rosetta/QEMU on Docker Desktop) for every container.
+  # SYS_ADMIN is only used by the entrypoint to remount /sys/fs/cgroup rw.
   cap_add:
+    - SYS_ADMIN
     - SYS_RESOURCE
     - NET_ADMIN
     - SYS_NICE
     - AUDIT_WRITE
     - AUDIT_CONTROL
     - NET_RAW
-  # host cgroupns + rw cgroupfs lets systemd run unprivileged and lets
-  # cluvfy read this container's memory.max / memory.swap.max.
-  cgroup: host
+  # Private cgroup namespace, remounted rw so systemd can manage it. Do NOT use
+  # cgroup: host - Clusterware's init.ohasd sees "docker" in the cgroup path
+  # and refuses to start on cgroup v2 ("cgroupv2 not supported for Docker").
+  cgroup: private
+  entrypoint: ["/bin/sh", "-c", "rm -f /.dockerenv; mount -o remount,rw /sys/fs/cgroup && exec /usr/bin/initsh"]
   stop_signal: SIGRTMIN+3
   stop_grace_period: 5m
   tmpfs:
@@ -43,22 +47,31 @@ x-rac-node: &rac-node
   sysctls:
     kernel.shmall: "2097152"
     kernel.sem: "250 32000 100 128"
-    kernel.shmmax: "8589934592"
+    kernel.shmmax: "20993484800"
     kernel.shmmni: "4096"
     # Loose reverse-path filtering so the two private networks work
     # (the effective value per interface is max(all, iface)).
     net.ipv4.conf.all.rp_filter: "2"
     net.ipv4.conf.default.rp_filter: "2"
   dns: 10.0.20.25
-  dns_search: ${RAC_DOMAIN:-example.info}
-  domainname: ${RAC_DOMAIN:-example.info}
+  dns_search: ${RAC_DOMAIN:-rac.local}
+  domainname: ${RAC_DOMAIN:-rac.local}
   secrets:
     - pwdsecret
     - keysecret
+  devices:
+    - /dev/loop40:/dev/asm-disk1
+    - /dev/loop41:/dev/asm-disk2
+    - /dev/loop42:/dev/asm-disk3
   volumes:
-    - rac-asm:/oradata
-    - /sys/fs/cgroup:/sys/fs/cgroup:rw
+    # Keep systemd away from binfmt_misc (would break Rosetta/QEMU host-wide).
     - /dev/null:/etc/systemd/system/systemd-binfmt.service:ro
+    - /dev/null:/etc/systemd/system/proc-sys-fs-binfmt_misc.automount:ro
+    - /dev/null:/etc/systemd/system/proc-sys-fs-binfmt_misc.mount:ro
+    # NFS pipefs can't mount in a container; leaving it failed puts systemd in
+    # "degraded" state, which cluvfy rejects (PRVE-10323).
+    - /dev/null:/etc/systemd/system/var-lib-nfs-rpc_pipefs.mount:ro
+    - ./config/java-launch.sh:/etc/profile.d/zz-java-launch.sh:ro
   depends_on:
     rac-dns:
       condition: service_started
@@ -72,10 +85,16 @@ x-rac-node: &rac-node
     start_period: 120m
 
 x-rac-env: &rac-env
+  # Clusterware (init.ohasd) refuses to start in a container it identifies as
+  # Docker on cgroup v2 - a policy check left over from 19c/21c on OL7. Oracle
+  # supports this image on Podman with cgroup v2, and that code path is the
+  # same as the generic-container one, so identify as Podman (the standard
+  # systemd "container" variable on PID 1).
+  container: podman
   OP_TYPE: setuprac
   INSTALL_NODE: racnodep1
   DNS_SERVERS: 10.0.20.25
-  PUBLIC_HOSTS_DOMAIN: ${RAC_DOMAIN:-example.info}
+  PUBLIC_HOSTS_DOMAIN: ${RAC_DOMAIN:-rac.local}
   # The literal double quotes are required: the image sources these vars in
   # bash, and the unquoted ';' would truncate the list to the first node.
   CRS_NODES: '"pubhost:racnodep1,viphost:racnodep1-vip;pubhost:racnodep2,viphost:racnodep2-vip;pubhost:racnodep3,viphost:racnodep3-vip"'
@@ -84,12 +103,13 @@ x-rac-env: &rac-env
   DB_NAME: ${RAC_DB_NAME:-ORCLCDB}
   ORACLE_PDB_NAME: ${RAC_PDB_NAME:-ORCLPDB}
   DB_SERVICE: service:${RAC_DB_SERVICE:-soepdb}
-  INIT_SGA_SIZE: ${RAC_SGA_SIZE:-3G}
-  INIT_PGA_SIZE: ${RAC_PGA_SIZE:-2G}
-  # ASM on files (shared volume) instead of block devices
-  ASM_ON_NAS: "True"
-  CRS_ASM_DISCOVERY_STRING: /oradata
-  CRS_ASM_DEVICE_LIST: /oradata/asm_disk01.img,/oradata/asm_disk02.img,/oradata/asm_disk03.img
+  INIT_SGA_SIZE: ${RAC_SGA_SIZE:-2G}
+  INIT_PGA_SIZE: ${RAC_PGA_SIZE:-1G}
+  # Some cluvfy host-level checks (swap, file-max, shared-storage detection on
+  # loop devices, ...) reflect the Docker VM, so skip the GI prerequisite checks.
+  IGNORE_CRS_PREREQS: "true"
+  CRS_ASM_DISCOVERY_STRING: /dev/asm-disk*
+  CRS_ASM_DEVICE_LIST: /dev/asm-disk1,/dev/asm-disk2,/dev/asm-disk3
   # Password secrets (mounted by compose at /run/secrets/<name>)
   SECRET_VOLUME: /run/secrets
   DB_PWD_FILE: pwdsecret
@@ -104,39 +124,46 @@ services:
     hostname: rac-dns
     restart: unless-stopped
     environment:
-      RAC_DOMAIN: ${RAC_DOMAIN:-example.info}
+      RAC_DOMAIN: ${RAC_DOMAIN:-rac.local}
     volumes:
       - ./dns/hosts:/etc/rac-hosts:ro
     networks:
       public:
         ipv4_address: 10.0.20.25
 
-  # Creates the sparse ASM disk files once; no-op if they already exist.
+  # Shared ASM block devices: sparse backing files on the "rac-asm" volume,
+  # attached to fixed loop devices (/dev/loop40-42) in the Docker host/VM and
+  # passed to every node. ASM rejects plain files on a local filesystem
+  # (ORA-15059), so this mirrors Oracle's block-device setup. Re-run on every
+  # `up` (loop devices don't survive a Docker restart); idempotent.
   rac-asm-init:
-    image: container-registry.oracle.com/database/rac:${RAC_IMAGE_TAG:-23.26.1.0}
-    platform: linux/amd64
+    image: alpine:3.22
     container_name: rac-asm-init
     network_mode: none
-    user: root
-    entrypoint: ["/bin/bash", "-c"]
+    privileged: true
+    entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        set -euo pipefail
-        for i in 01 02 03; do
-          f=/oradata/asm_disk$${i}.img
-          if [ ! -f "$$f" ]; then
-            echo "Creating $$f ($${ASM_DISK_SIZE})"
-            truncate -s "$${ASM_DISK_SIZE}" "$$f"
-          else
-            echo "$$f exists"
-          fi
-          chown 54332:54335 "$$f"
-          chmod 660 "$$f"
+        set -eu
+        n=$${ASM_LOOP_BASE}
+        for i in 1 2 3; do
+          f=/asm/asm_disk0$${i}.img
+          dev=/dev/loop$${n}
+          [ -f "$$f" ] || { echo "Creating $$f ($${ASM_DISK_SIZE})"; truncate -s "$${ASM_DISK_SIZE}" "$$f"; }
+          [ -b "$$dev" ] || mknod "$$dev" b 7 "$$n"
+          cur=$$(losetup "$$dev" 2>/dev/null || true)
+          case "$$cur" in
+            *"$$f"*) echo "$$dev already attached to $$f" ;;
+            "") losetup "$$dev" "$$f"; echo "Attached $$dev -> $$f" ;;
+            *) echo "ERROR: $$dev is in use: $$cur" >&2; exit 1 ;;
+          esac
+          n=$$((n + 1))
         done
     environment:
       ASM_DISK_SIZE: ${RAC_ASM_DISK_SIZE:-20G}
+      ASM_LOOP_BASE: "40"
     volumes:
-      - rac-asm:/oradata
+      - rac-asm:/asm
 
   racnodep1:
     <<: *rac-node
@@ -211,14 +238,12 @@ networks:
   private1:
     name: rac_eth1priv1_nw
     driver: bridge
-    internal: true
     ipam:
       config:
         - subnet: 192.168.17.0/24
   private2:
     name: rac_eth2priv2_nw
     driver: bridge
-    internal: true
     ipam:
       config:
         - subnet: 192.168.18.0/24

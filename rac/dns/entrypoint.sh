@@ -3,7 +3,7 @@
 # short names in /etc/rac-hosts; everything else is forwarded to Docker's
 # embedded resolver.
 set -eu
-DOMAIN="${RAC_DOMAIN:-example.info}"
+DOMAIN="${RAC_DOMAIN:-rac.local}"
 
 exec dnsmasq \
   --keep-in-foreground \

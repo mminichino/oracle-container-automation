@@ -7,8 +7,9 @@
 #   ./rac.sh shell [n] bash shell on node n (default 1)
 #   ./rac.sh sql       sqlplus as sysdba on node 1
 #   ./rac.sh stop      stop containers (keeps the cluster)
-#   ./rac.sh start     start a stopped cluster
-#   ./rac.sh down      remove containers and networks (keeps ASM volume + secrets)
+#   ./rac.sh start     start a stopped cluster (also after a Docker restart)
+#   ./rac.sh down      remove containers/networks, detach ASM loop devices
+#                      (keeps the ASM volume + secrets)
 #   ./rac.sh clean     remove everything, including ASM disks and secrets
 set -euo pipefail
 
@@ -39,12 +40,12 @@ preflight() {
   local arch mem_gb
   arch=$(docker info --format '{{.Architecture}}')
   if [[ "$arch" != "x86_64" ]]; then
-    echo "WARNING: docker host architecture is $arch. The RAC image is linux/amd64 only;"
-    echo "         Grid Infrastructure under emulation is unsupported and may fail."
+    echo "NOTE: docker host architecture is $arch; the linux/amd64 RAC image runs under"
+    echo "      emulation (Rosetta). Expect setup to take well over an hour."
   fi
   mem_gb=$(( $(docker info --format '{{.MemTotal}}') / 1024 / 1024 / 1024 ))
   if (( mem_gb < 30 )); then
-    echo "WARNING: docker host has ${mem_gb} GiB RAM; 3 RAC nodes need about 32 GiB."
+    die "docker has ${mem_gb} GiB RAM; 3 RAC nodes need about 32 GiB (Docker Desktop: Settings > Resources)."
   fi
 
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -119,10 +120,23 @@ cmd_status() {
   fi
 }
 
+# Detach the ASM loop devices (/dev/loop40-42) from the Docker host/VM.
+detach_loops() {
+  docker run --rm --privileged --network none alpine:3.22 sh -c \
+    'for n in 40 41 42; do losetup -d /dev/loop$n 2>/dev/null && echo "Detached /dev/loop$n"; done; true'
+}
+
+cmd_down() {
+  "${DC[@]}" down --remove-orphans
+  detach_loops
+}
+
 cmd_clean() {
   read -r -p "This deletes the cluster, ASM disks and secrets. Continue? [y/N] " a
   [[ "$a" =~ ^[Yy]$ ]] || exit 0
-  "${DC[@]}" down -v --remove-orphans
+  "${DC[@]}" down --remove-orphans
+  detach_loops
+  docker volume rm rac-asm 2>/dev/null || true
   rm -rf "$SECRETS_DIR"
 }
 
@@ -133,8 +147,10 @@ case "${1:-}" in
   shell)  docker exec -it "$(node "${2:-1}")" /bin/bash ;;
   sql)    docker exec -it racnodep1 su - oracle -c "sqlplus / as sysdba" ;;
   stop)   "${DC[@]}" stop ;;
-  start)  "${DC[@]}" start ;;
-  down)   "${DC[@]}" down --remove-orphans ;;
+  # "up" (not "start") so rac-asm-init re-attaches the loop devices, which
+  # don't survive a Docker Desktop restart.
+  start)  "${DC[@]}" up -d ;;
+  down)   cmd_down ;;
   clean)  cmd_clean ;;
-  *) sed -n '2,13p' "$0"; exit 1 ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
