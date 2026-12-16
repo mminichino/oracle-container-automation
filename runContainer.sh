@@ -55,5 +55,4 @@ docker run --privileged -d --name $CONTAINER_NAME \
 	-e ORACLE_EDITION=EE \
 	-e ORACLE_CHARACTERSET=AL32UTF8 \
 	-v /opt/oracle/oradata \
-	--volume-driver netapp \
 	$IMAGE_NAME
