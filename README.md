@@ -21,7 +21,7 @@ For Database 26ai, use version `23.26.1`. The image is based on Oracle Linux 8 a
 $ ./buildDockerImage.sh -v 23.26.1
 ````
 
-To run a container with a new instance, install NetApp Trident so that docker will automaticaly provision a new volume for the new database. Note the password complexity requirements for 12.2 and higher.
+To run a container with a new instance, docker will automatically provision a new volume for the new database. Note the password complexity requirements for 12.2 and higher.
 
 ````
 $ ./runContainer.sh -v 19.3.0 -s test01 -p 'Password0!'

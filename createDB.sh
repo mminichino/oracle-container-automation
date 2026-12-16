@@ -70,13 +70,11 @@ dbca -silent -createDatabase -responseFile $ORACLE_BASE/dbca.rsp ||
  cat /opt/oracle/cfgtoollogs/dbca/$ORACLE_SID/$ORACLE_SID.log ||
  cat /opt/oracle/cfgtoollogs/dbca/$ORACLE_SID.log
 
-# Starting with 23ai, DBCA sets LOCAL_LISTENER to a generated alias (LISTENER_<SID>) that is
-# defined in a tnsnames.ora entry bound to the build-time hostname. The tnsnames.ora file
-# is replaced below and the container hostname changes, so the alias would not resolve and
-# the instance would never register with the listener (ORA-12514). Clear it so that the
-# instance registers with the default listener on port 1521.
-dbMajorRev=$(echo $DB_INSTALL_VERSION | sed -n -e 's/^\([0-9]*\)\..*$/\1/p')
-if [ -n "$dbMajorRev" ] && [ "$dbMajorRev" -ge 23 ]; then
+# DBCA may set LOCAL_LISTENER to a generated alias (LISTENER_<SID>) that is defined in a
+# tnsnames.ora entry bound to the build-time hostname. The tnsnames.ora file is replaced
+# below and the container hostname changes, so the alias would not resolve and the instance
+# would never register with the listener (ORA-12514). Clear it so that the instance
+# registers with the default listener on port 1521.
 echo -n "Clearing LOCAL_LISTENER ..."
 sqlplus -S / as sysdba << EOF
    set heading off;
@@ -87,7 +85,6 @@ sqlplus -S / as sysdba << EOF
    exit;
 EOF
 echo "Done."
-fi
 
 echo "$ORACLE_SID= 
   (DESCRIPTION = 
