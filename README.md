@@ -51,3 +51,7 @@ To restart the container:
 ````
 $ docker start test01
 ````
+
+## Oracle RAC (3 nodes)
+
+The `rac/` directory runs a three-node Oracle RAC 26ai (23.26.1) cluster from Oracle's prebuilt RAC image using Docker Compose. Run `cd rac && ./rac.sh up`. See [rac/README.md](rac/README.md).

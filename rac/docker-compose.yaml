@@ -1,0 +1,234 @@
+# Three-node Oracle RAC 23.26ai on Docker (single Docker host).
+#
+# Use ./rac.sh rather than calling docker compose directly; it creates the
+# password secrets first. See rac/README.md.
+#
+# Layout (defaults from .env):
+#   public   10.0.20.0/24     eth0  nodes .170-.172, VIPs .160-.162, SCAN .235-.237, DNS .25
+#   private1 192.168.17.0/24  eth1  interconnect
+#   private2 192.168.18.0/24  eth2  interconnect
+#   ASM disks are files on the shared named volume "rac-asm" mounted at /oradata.
+
+name: rac
+
+x-rac-node: &rac-node
+  image: container-registry.oracle.com/database/rac:${RAC_IMAGE_TAG:-23.26.1.0}
+  platform: linux/amd64
+  tty: true
+  stdin_open: true
+  restart: unless-stopped
+  # The image boots systemd as PID 1, which then runs the RAC setup scripts.
+  # Do NOT use privileged: systemd-binfmt would unregister the host's binfmt
+  # handlers (e.g. Rosetta/QEMU on Docker Desktop) for every container.
+  cap_add:
+    - SYS_RESOURCE
+    - NET_ADMIN
+    - SYS_NICE
+    - AUDIT_WRITE
+    - AUDIT_CONTROL
+    - NET_RAW
+  # host cgroupns + rw cgroupfs lets systemd run unprivileged and lets
+  # cluvfy read this container's memory.max / memory.swap.max.
+  cgroup: host
+  stop_signal: SIGRTMIN+3
+  stop_grace_period: 5m
+  tmpfs:
+    - /run
+    - /run/lock
+  shm_size: ${RAC_SHM_SIZE:-4G}
+  mem_limit: ${RAC_NODE_MEMORY:-16G}
+  memswap_limit: ${RAC_NODE_MEMORY_SWAP:-32G}
+  ulimits:
+    rtprio: 99
+  sysctls:
+    kernel.shmall: "2097152"
+    kernel.sem: "250 32000 100 128"
+    kernel.shmmax: "8589934592"
+    kernel.shmmni: "4096"
+    # Loose reverse-path filtering so the two private networks work
+    # (the effective value per interface is max(all, iface)).
+    net.ipv4.conf.all.rp_filter: "2"
+    net.ipv4.conf.default.rp_filter: "2"
+  dns: 10.0.20.25
+  dns_search: ${RAC_DOMAIN:-example.info}
+  domainname: ${RAC_DOMAIN:-example.info}
+  secrets:
+    - pwdsecret
+    - keysecret
+  volumes:
+    - rac-asm:/oradata
+    - /sys/fs/cgroup:/sys/fs/cgroup:rw
+    - /dev/null:/etc/systemd/system/systemd-binfmt.service:ro
+  depends_on:
+    rac-dns:
+      condition: service_started
+    rac-asm-init:
+      condition: service_completed_successfully
+  healthcheck:
+    test: ["CMD", "/bin/python3", "/opt/scripts/startup/scripts/main.py", "--checkracstatus"]
+    interval: 60s
+    timeout: 60s
+    retries: 3
+    start_period: 120m
+
+x-rac-env: &rac-env
+  OP_TYPE: setuprac
+  INSTALL_NODE: racnodep1
+  DNS_SERVERS: 10.0.20.25
+  PUBLIC_HOSTS_DOMAIN: ${RAC_DOMAIN:-example.info}
+  # The literal double quotes are required: the image sources these vars in
+  # bash, and the unquoted ';' would truncate the list to the first node.
+  CRS_NODES: '"pubhost:racnodep1,viphost:racnodep1-vip;pubhost:racnodep2,viphost:racnodep2-vip;pubhost:racnodep3,viphost:racnodep3-vip"'
+  SCAN_NAME: racnodepc1-scan
+  CLUSTER_NAME: ${RAC_CLUSTER_NAME:-racnodepc1}
+  DB_NAME: ${RAC_DB_NAME:-ORCLCDB}
+  ORACLE_PDB_NAME: ${RAC_PDB_NAME:-ORCLPDB}
+  DB_SERVICE: service:${RAC_DB_SERVICE:-soepdb}
+  INIT_SGA_SIZE: ${RAC_SGA_SIZE:-3G}
+  INIT_PGA_SIZE: ${RAC_PGA_SIZE:-2G}
+  # ASM on files (shared volume) instead of block devices
+  ASM_ON_NAS: "True"
+  CRS_ASM_DISCOVERY_STRING: /oradata
+  CRS_ASM_DEVICE_LIST: /oradata/asm_disk01.img,/oradata/asm_disk02.img,/oradata/asm_disk03.img
+  # Password secrets (mounted by compose at /run/secrets/<name>)
+  SECRET_VOLUME: /run/secrets
+  DB_PWD_FILE: pwdsecret
+  PWD_KEY: keysecret
+
+services:
+  # Resolves node, VIP and SCAN names for the cluster.
+  rac-dns:
+    build: ./dns
+    image: rac-dnsmasq:local
+    container_name: rac-dns
+    hostname: rac-dns
+    restart: unless-stopped
+    environment:
+      RAC_DOMAIN: ${RAC_DOMAIN:-example.info}
+    volumes:
+      - ./dns/hosts:/etc/rac-hosts:ro
+    networks:
+      public:
+        ipv4_address: 10.0.20.25
+
+  # Creates the sparse ASM disk files once; no-op if they already exist.
+  rac-asm-init:
+    image: container-registry.oracle.com/database/rac:${RAC_IMAGE_TAG:-23.26.1.0}
+    platform: linux/amd64
+    container_name: rac-asm-init
+    network_mode: none
+    user: root
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        for i in 01 02 03; do
+          f=/oradata/asm_disk$${i}.img
+          if [ ! -f "$$f" ]; then
+            echo "Creating $$f ($${ASM_DISK_SIZE})"
+            truncate -s "$${ASM_DISK_SIZE}" "$$f"
+          else
+            echo "$$f exists"
+          fi
+          chown 54332:54335 "$$f"
+          chmod 660 "$$f"
+        done
+    environment:
+      ASM_DISK_SIZE: ${RAC_ASM_DISK_SIZE:-20G}
+    volumes:
+      - rac-asm:/oradata
+
+  racnodep1:
+    <<: *rac-node
+    container_name: racnodep1
+    hostname: racnodep1
+    environment:
+      <<: *rac-env
+      CRS_PRIVATE_IP1: 192.168.17.170
+      CRS_PRIVATE_IP2: 192.168.18.170
+    ports:
+      - "${RAC_HOST_PORT:-1521}:1521"
+    networks:
+      public:
+        ipv4_address: 10.0.20.170
+        interface_name: eth0
+        gw_priority: 100
+      private1:
+        ipv4_address: 192.168.17.170
+        interface_name: eth1
+      private2:
+        ipv4_address: 192.168.18.170
+        interface_name: eth2
+
+  racnodep2:
+    <<: *rac-node
+    container_name: racnodep2
+    hostname: racnodep2
+    environment:
+      <<: *rac-env
+      CRS_PRIVATE_IP1: 192.168.17.171
+      CRS_PRIVATE_IP2: 192.168.18.171
+    networks:
+      public:
+        ipv4_address: 10.0.20.171
+        interface_name: eth0
+        gw_priority: 100
+      private1:
+        ipv4_address: 192.168.17.171
+        interface_name: eth1
+      private2:
+        ipv4_address: 192.168.18.171
+        interface_name: eth2
+
+  racnodep3:
+    <<: *rac-node
+    container_name: racnodep3
+    hostname: racnodep3
+    environment:
+      <<: *rac-env
+      CRS_PRIVATE_IP1: 192.168.17.172
+      CRS_PRIVATE_IP2: 192.168.18.172
+    networks:
+      public:
+        ipv4_address: 10.0.20.172
+        interface_name: eth0
+        gw_priority: 100
+      private1:
+        ipv4_address: 192.168.17.172
+        interface_name: eth1
+      private2:
+        ipv4_address: 192.168.18.172
+        interface_name: eth2
+
+networks:
+  public:
+    name: rac_eth0pub1_nw
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.0.20.0/24
+          gateway: 10.0.20.1
+  private1:
+    name: rac_eth1priv1_nw
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.168.17.0/24
+  private2:
+    name: rac_eth2priv2_nw
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.168.18.0/24
+
+volumes:
+  rac-asm:
+    name: rac-asm
+
+secrets:
+  pwdsecret:
+    file: ./secrets/pwdfile.enc
+  keysecret:
+    file: ./secrets/key.pem
