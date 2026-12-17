@@ -1,0 +1,11 @@
+# Public network (10.0.20.0/24). Names are expanded with the RAC domain.
+10.0.20.25   rac-dns
+10.0.20.170  racnodep1
+10.0.20.171  racnodep2
+10.0.20.172  racnodep3
+10.0.20.160  racnodep1-vip
+10.0.20.161  racnodep2-vip
+10.0.20.162  racnodep3-vip
+10.0.20.235  racnodepc1-scan
+10.0.20.236  racnodepc1-scan
+10.0.20.237  racnodepc1-scan
